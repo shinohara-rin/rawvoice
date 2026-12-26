@@ -989,16 +989,18 @@ final class RawVoiceEngine {
     let asr = OptionalLiveASR()
     var hud: HUDPanelController?
 
-    private var audioEngine: AVAudioEngine?
+    private let audioQueue = DispatchQueue(label: "dev.rin.rawvoice.audio", qos: .userInteractive)
+    private var audioEngine: AVAudioEngine? // accessed exclusively on audioQueue
     private let pcmLock = NSLock()
     private var pcmSamples: [Int16] = []
     private var liveLevel: Double = 0.0
+    private var activeSessionSeq = 0 // guarded by pcmLock
 
     private(set) var isRecording = false
     private(set) var hotkeyReady = false
     private var sessionSeq = 0
     private var recordingStartedAt: Double = 0
-    private var keyDownAt: Double = 0
+    private var keyDownEventTime: Double = 0
     private var hotkeyDown = false
     private var handsFree = false
     private var otherKeyPressedDuringHold = false
@@ -1070,11 +1072,12 @@ final class RawVoiceEngine {
                 return Unmanaged.passUnretained(event)
             }
             let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+            let eventTime = Double(event.timestamp) / 1_000_000_000.0
             if type == .flagsChanged {
                 let flags = event.flags
-                DispatchQueue.main.async { engine.handleFlagsChanged(keyCode: keyCode, flags: flags) }
+                DispatchQueue.main.async { engine.handleFlagsChanged(keyCode: keyCode, flags: flags, eventTime: eventTime) }
             } else if type == .keyDown {
-                DispatchQueue.main.async { engine.handleKeyDown(keyCode: keyCode) }
+                DispatchQueue.main.async { engine.handleKeyDown(keyCode: keyCode, eventTime: eventTime) }
             }
             return Unmanaged.passUnretained(event)
         }
@@ -1120,18 +1123,14 @@ final class RawVoiceEngine {
             return
         }
 
-        let eng = AVAudioEngine()
-        let input = eng.inputNode
-        let inFormat = input.outputFormat(forBus: 0)
-        guard inFormat.sampleRate > 0, inFormat.channelCount > 0,
-              let outFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000.0, channels: 1, interleaved: true),
-              let conv = AVAudioConverter(from: inFormat, to: outFormat)
-        else {
-            fputs("[rawvoice] Failed to initialize microphone audio format.\n", stderr)
-            return
-        }
+        isRecording = true
+        sessionSeq += 1
+        let mySession = sessionSeq
+        recordingStartedAt = Date().timeIntervalSince1970
+        handsFree = handsFreeMode
 
         pcmLock.lock()
+        activeSessionSeq = mySession
         pcmSamples.removeAll(keepingCapacity: true)
         pcmSamples.reserveCapacity(16000 * 30)
         liveLevel = 0.0
@@ -1144,56 +1143,7 @@ final class RawVoiceEngine {
         asrInFlight = false
         otherKeyPressedDuringHold = false
 
-        input.installTap(onBus: 0, bufferSize: 2048, format: inFormat) { [weak self] buffer, _ in
-            guard let self = self else { return }
-            let ratio = outFormat.sampleRate / inFormat.sampleRate
-            let outFrames = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 32)
-            guard let outBuf = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: outFrames) else { return }
-
-            var error: NSError?
-            var consumed = false
-            let inputBlock: AVAudioConverterInputBlock = { _, outStatus in
-                if consumed {
-                    outStatus.pointee = .noDataNow
-                    return nil
-                }
-                consumed = true
-                outStatus.pointee = .haveData
-                return buffer
-            }
-            conv.convert(to: outBuf, error: &error, withInputFrom: inputBlock)
-            let count = Int(outBuf.frameLength)
-            guard error == nil, count > 0, let ch = outBuf.int16ChannelData else { return }
-            let ptr = ch[0]
-            var sumSq: Double = 0
-            for i in 0..<count {
-                let v = Double(ptr[i]) / 32768.0
-                sumSq += v * v
-            }
-            let rms = sqrt(sumSq / Double(count))
-            let norm = min(1.0, pow(rms / 0.14, 0.7))
-
-            self.pcmLock.lock()
-            self.pcmSamples.append(contentsOf: UnsafeBufferPointer(start: ptr, count: count))
-            self.liveLevel = self.liveLevel * 0.4 + norm * 0.6
-            self.pcmLock.unlock()
-        }
-
-        do {
-            eng.prepare()
-            try eng.start()
-        } catch {
-            input.removeTap(onBus: 0)
-            fputs("[rawvoice] Mic start failed: \(error.localizedDescription)\n", stderr)
-            return
-        }
-
-        audioEngine = eng
-        isRecording = true
-        sessionSeq += 1
-        let mySession = sessionSeq
-        recordingStartedAt = Date().timeIntervalSince1970
-        handsFree = handsFreeMode
+        // Show HUD immediately (<2ms) so audio hardware wake-up never stalls hotkey timing.
         refreshHUD()
 
         if config.showHud {
@@ -1217,6 +1167,98 @@ final class RawVoiceEngine {
         }
         maxTimer = maxWork
         DispatchQueue.main.asyncAfter(deadline: .now() + 300.0, execute: maxWork)
+
+        // Start AVAudioEngine off the main thread so hardware wake-up never delays tap/hold detection.
+        audioQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.pcmLock.lock()
+            let stillActive = (self.activeSessionSeq == mySession)
+            self.pcmLock.unlock()
+            guard stillActive else { return }
+
+            if let prev = self.audioEngine {
+                prev.inputNode.removeTap(onBus: 0)
+                prev.stop()
+                self.audioEngine = nil
+            }
+
+            let eng = AVAudioEngine()
+            let input = eng.inputNode
+            let inFormat = input.outputFormat(forBus: 0)
+            guard inFormat.sampleRate > 0, inFormat.channelCount > 0,
+                  let outFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000.0, channels: 1, interleaved: true),
+                  let conv = AVAudioConverter(from: inFormat, to: outFormat)
+            else {
+                fputs("[rawvoice] Failed to initialize microphone audio format.\n", stderr)
+                DispatchQueue.main.async {
+                    if self.isRecording && self.sessionSeq == mySession {
+                        self.stopRecording(send: false)
+                    }
+                }
+                return
+            }
+
+            input.installTap(onBus: 0, bufferSize: 2048, format: inFormat) { [weak self] buffer, _ in
+                guard let self = self else { return }
+                let ratio = outFormat.sampleRate / inFormat.sampleRate
+                let outFrames = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 32)
+                guard let outBuf = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: outFrames) else { return }
+
+                var error: NSError?
+                var consumed = false
+                let inputBlock: AVAudioConverterInputBlock = { _, outStatus in
+                    if consumed {
+                        outStatus.pointee = .noDataNow
+                        return nil
+                    }
+                    consumed = true
+                    outStatus.pointee = .haveData
+                    return buffer
+                }
+                conv.convert(to: outBuf, error: &error, withInputFrom: inputBlock)
+                let count = Int(outBuf.frameLength)
+                guard error == nil, count > 0, let ch = outBuf.int16ChannelData else { return }
+                let ptr = ch[0]
+                var sumSq: Double = 0
+                for i in 0..<count {
+                    let v = Double(ptr[i]) / 32768.0
+                    sumSq += v * v
+                }
+                let rms = sqrt(sumSq / Double(count))
+                let norm = min(1.0, pow(rms / 0.14, 0.7))
+
+                self.pcmLock.lock()
+                if self.activeSessionSeq == mySession {
+                    self.pcmSamples.append(contentsOf: UnsafeBufferPointer(start: ptr, count: count))
+                    self.liveLevel = self.liveLevel * 0.4 + norm * 0.6
+                }
+                self.pcmLock.unlock()
+            }
+
+            do {
+                eng.prepare()
+                try eng.start()
+            } catch {
+                input.removeTap(onBus: 0)
+                fputs("[rawvoice] Mic start failed: \(error.localizedDescription)\n", stderr)
+                DispatchQueue.main.async {
+                    if self.isRecording && self.sessionSeq == mySession {
+                        self.stopRecording(send: false)
+                    }
+                }
+                return
+            }
+
+            self.pcmLock.lock()
+            let stillActiveAfterStart = (self.activeSessionSeq == mySession)
+            self.pcmLock.unlock()
+            if stillActiveAfterStart {
+                self.audioEngine = eng
+            } else {
+                input.removeTap(onBus: 0)
+                eng.stop()
+            }
+        }
     }
 
     private func currentPreviewText() -> String {
@@ -1297,80 +1339,87 @@ final class RawVoiceEngine {
             return
         }
         isRecording = false
+        sessionSeq += 1
         let dur = max(0.0, Date().timeIntervalSince1970 - recordingStartedAt)
-
-        if let eng = audioEngine {
-            eng.inputNode.removeTap(onBus: 0)
-            eng.stop()
-        }
-        audioEngine = nil
         handsFree = false
         hud?.hide()
 
         pcmLock.lock()
-        let samples = pcmSamples
-        pcmSamples.removeAll(keepingCapacity: false)
-        liveLevel = 0.0
+        activeSessionSeq = 0
         pcmLock.unlock()
-
-        guard send else { return }
-
-        // 50ms RMS energy gate: drops accidental taps & pure silence
-        let audioDur = Double(samples.count) / 16000.0
-        guard max(dur, audioDur) >= 0.28, samples.count >= 4480 else { return }
-
-        let frameLen = 800
-        var maxFrameRms = 0.0
-        var voicedFrames = 0
-        var idx = 0
-        while idx + frameLen <= samples.count {
-            var sumSq = 0.0
-            for j in idx..<(idx + frameLen) {
-                let v = Double(samples[j]) / 32768.0
-                sumSq += v * v
-            }
-            let rms = sqrt(sumSq / Double(frameLen))
-            if rms > maxFrameRms { maxFrameRms = rms }
-            if rms >= 0.008 { voicedFrames += 1 }
-            idx += frameLen
-        }
-        guard maxFrameRms >= 0.010, voicedFrames >= 3 else { return }
 
         let autoSubmit = config.autoSubmit
         let prefixEmoji = config.prefixEmoji
         let maxClips = config.maxClips
 
-        DispatchQueue.global(qos: .userInitiated).async {
-            try? FileManager.default.createDirectory(atPath: Paths.clipsDir, withIntermediateDirectories: true)
-            let df = DateFormatter()
-            df.locale = Locale(identifier: "en_US_POSIX")
-            df.dateFormat = "yyyyMMdd-HHmmss-SSS"
-            let stem = df.string(from: Date())
-            let wavPath = "\(Paths.clipsDir)/\(stem).wav"
-            let m4aPath = "\(Paths.clipsDir)/\(stem).m4a"
-
-            guard writeWavFile(samples: samples, sampleRate: 16000, to: wavPath) else { return }
-            var finalPath = m4aPath
-            if convertWavToM4a(wavPath: wavPath, m4aPath: m4aPath) {
-                try? FileManager.default.removeItem(atPath: wavPath)
-            } else {
-                finalPath = wavPath
+        audioQueue.async { [weak self] in
+            guard let self = self else { return }
+            if let eng = self.audioEngine {
+                eng.inputNode.removeTap(onBus: 0)
+                eng.stop()
+                self.audioEngine = nil
             }
-            pruneOldClips(maxClips: maxClips)
 
-            let payload = prefixEmoji ? "🎙️ \(finalPath)" : finalPath
-            pasteIntoFrontmostApp(payload, autoSubmit: autoSubmit)
+            self.pcmLock.lock()
+            let samples = self.pcmSamples
+            self.pcmSamples.removeAll(keepingCapacity: false)
+            self.liveLevel = 0.0
+            self.pcmLock.unlock()
+
+            guard send else { return }
+
+            // 50ms RMS energy gate: drops accidental taps & pure silence
+            let audioDur = Double(samples.count) / 16000.0
+            guard max(dur, audioDur) >= 0.28, samples.count >= 4480 else { return }
+
+            let frameLen = 800
+            var maxFrameRms = 0.0
+            var voicedFrames = 0
+            var idx = 0
+            while idx + frameLen <= samples.count {
+                var sumSq = 0.0
+                for j in idx..<(idx + frameLen) {
+                    let v = Double(samples[j]) / 32768.0
+                    sumSq += v * v
+                }
+                let rms = sqrt(sumSq / Double(frameLen))
+                if rms > maxFrameRms { maxFrameRms = rms }
+                if rms >= 0.008 { voicedFrames += 1 }
+                idx += frameLen
+            }
+            guard maxFrameRms >= 0.010, voicedFrames >= 3 else { return }
+
+            DispatchQueue.global(qos: .userInitiated).async {
+                try? FileManager.default.createDirectory(atPath: Paths.clipsDir, withIntermediateDirectories: true)
+                let df = DateFormatter()
+                df.locale = Locale(identifier: "en_US_POSIX")
+                df.dateFormat = "yyyyMMdd-HHmmss-SSS"
+                let stem = df.string(from: Date())
+                let wavPath = "\(Paths.clipsDir)/\(stem).wav"
+                let m4aPath = "\(Paths.clipsDir)/\(stem).m4a"
+
+                guard writeWavFile(samples: samples, sampleRate: 16000, to: wavPath) else { return }
+                var finalPath = m4aPath
+                if convertWavToM4a(wavPath: wavPath, m4aPath: m4aPath) {
+                    try? FileManager.default.removeItem(atPath: wavPath)
+                } else {
+                    finalPath = wavPath
+                }
+                pruneOldClips(maxClips: maxClips)
+
+                let payload = prefixEmoji ? "🎙️ \(finalPath)" : finalPath
+                pasteIntoFrontmostApp(payload, autoSubmit: autoSubmit)
+            }
         }
     }
 
-    private func handleFlagsChanged(keyCode: Int64, flags: CGEventFlags) {
+    private func handleFlagsChanged(keyCode: Int64, flags: CGEventFlags, eventTime: Double) {
         guard keyCode == config.hotkey.keyCode else { return }
         let isDown = flags.contains(config.hotkey.modifierFlag)
-        let now = Date().timeIntervalSince1970
 
         if isDown && !hotkeyDown {
             hotkeyDown = true
-            keyDownAt = now
+            keyDownEventTime = eventTime
             otherKeyPressedDuringHold = false
             if !isRecording {
                 startRecording(handsFreeMode: false)
@@ -1380,13 +1429,13 @@ final class RawVoiceEngine {
         } else if !isDown && hotkeyDown {
             hotkeyDown = false
             guard isRecording else { return }
-            let held = now - keyDownAt
+            let held = max(0.0, eventTime - keyDownEventTime)
             if otherKeyPressedDuringHold && held < 0.6 {
                 stopRecording(send: false)
                 return
             }
             if !handsFree {
-                if held < 0.32 {
+                if held < 0.35 {
                     handsFree = true
                     refreshHUD()
                 } else {
@@ -1396,7 +1445,7 @@ final class RawVoiceEngine {
         }
     }
 
-    private func handleKeyDown(keyCode: Int64) {
+    private func handleKeyDown(keyCode: Int64, eventTime: Double) {
         guard isRecording else { return }
         if keyCode == 53 { // Esc cancels recording
             stopRecording(send: false)
@@ -1404,7 +1453,7 @@ final class RawVoiceEngine {
         }
         if hotkeyDown && !handsFree {
             otherKeyPressedDuringHold = true
-            if Date().timeIntervalSince1970 - keyDownAt < 0.45 {
+            if max(0.0, eventTime - keyDownEventTime) < 0.45 {
                 stopRecording(send: false)
             }
         }
