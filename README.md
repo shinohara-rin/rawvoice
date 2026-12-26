@@ -1,7 +1,7 @@
 # rawvoice
 
 > **I've completely solved dictation.**  
-> A new era—the multimodal era—is coming.  
+> A new era—the audio-native era—is coming.  
 > I have open-sourced it.
 
 *Where we're going, we don't need dictation.* Hold a key, talk, let go—`rawvoice` saves a tiny `.m4a` and pastes its path straight into **Codex** or **Antigravity** so the model hears your actual voice instead of mangled speech-to-text.
