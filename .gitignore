@@ -1,0 +1,7 @@
+.DS_Store
+bin/
+RawVoice.app/
+.build/
+*.o
+__pycache__/
+*.pyc
