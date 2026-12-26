@@ -6,15 +6,13 @@ OUT_BIN="${ROOT}/bin/rawvoice"
 BIN_DIR="${HOME}/.local/bin"
 
 mkdir -p "${ROOT}/bin" "${BIN_DIR}"
-rm -rf "${ROOT}/RawVoice.app" "${ROOT}/app"
 
 TMP_OBJ="$(mktemp -t rawvoice-sherpa).o"
 trap 'rm -f "${TMP_OBJ}"' EXIT
 
-echo "Compiling optional sherpa-onnx dlopen bridge..."
+echo "Building rawvoice..."
 /usr/bin/clang -O2 -target arm64-apple-macos14.0 -c "${ROOT}/src/sherpa_bridge.c" -o "${TMP_OBJ}"
 
-echo "Compiling rawvoice single-file CLI + MCP binary..."
 /usr/bin/swiftc -O -target arm64-apple-macos14.0 \
   -import-objc-header "${ROOT}/src/sherpa_bridge.h" \
   "${ROOT}/src/main.swift" "${TMP_OBJ}" \
@@ -32,7 +30,7 @@ fi
 
 echo ""
 echo "Built: ${OUT_BIN} ($(du -sh "${OUT_BIN}" | awk '{print $1}'))"
-echo "CLI / MCP entrypoint: ${BIN_DIR}/rawvoice"
+echo "Installed: ${BIN_DIR}/rawvoice"
 echo ""
 echo "Next steps:"
 echo "  1. rawvoice setup   # Register Codex MCP + Antigravity plugin"

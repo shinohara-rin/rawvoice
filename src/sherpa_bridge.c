@@ -6,7 +6,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef const char *(*FnGetVersionStr)(void);
 typedef const SherpaOnnxOfflineRecognizer *(*FnCreateOfflineRecognizer)(
     const SherpaOnnxOfflineRecognizerConfig *config);
 typedef void (*FnDestroyOfflineRecognizer)(
@@ -33,7 +32,6 @@ struct RVSherpaContext {
     void *capi_handle;
     const SherpaOnnxOfflineRecognizer *recognizer;
 
-    FnGetVersionStr fn_version;
     FnCreateOfflineRecognizer fn_create_recognizer;
     FnDestroyOfflineRecognizer fn_destroy_recognizer;
     FnCreateOfflineStream fn_create_stream;
@@ -45,7 +43,6 @@ struct RVSherpaContext {
 
     float *scratch;
     int32_t scratch_cap;
-    char version_str[64];
 };
 
 static void set_err(char *err_buf, int err_buf_len, const char *msg) {
@@ -65,7 +62,6 @@ static char *dup_or_empty(const char *s) {
 
 RVSherpaContext *rv_sherpa_create(
     const char *lib_dir,
-    int backend,
     const char *model_path,
     const char *tokens_path,
     int num_threads,
@@ -106,7 +102,6 @@ RVSherpaContext *rv_sherpa_create(
         return NULL;
     }
 
-    ctx->fn_version = (FnGetVersionStr)dlsym(ctx->capi_handle, "SherpaOnnxGetVersionStr");
     ctx->fn_create_recognizer = (FnCreateOfflineRecognizer)dlsym(ctx->capi_handle, "SherpaOnnxCreateOfflineRecognizer");
     ctx->fn_destroy_recognizer = (FnDestroyOfflineRecognizer)dlsym(ctx->capi_handle, "SherpaOnnxDestroyOfflineRecognizer");
     ctx->fn_create_stream = (FnCreateOfflineStream)dlsym(ctx->capi_handle, "SherpaOnnxCreateOfflineStream");
@@ -123,13 +118,6 @@ RVSherpaContext *rv_sherpa_create(
         set_err(err_buf, err_buf_len, "missing required SherpaOnnx offline C API symbols");
         rv_sherpa_destroy(ctx);
         return NULL;
-    }
-
-    if (ctx->fn_version) {
-        const char *ver = ctx->fn_version();
-        snprintf(ctx->version_str, sizeof(ctx->version_str), "%s", ver ? ver : "unknown");
-    } else {
-        snprintf(ctx->version_str, sizeof(ctx->version_str), "unknown");
     }
 
     // Over-allocate zeroed storage for forward compatibility with trailing struct fields
@@ -149,19 +137,9 @@ RVSherpaContext *rv_sherpa_create(
     cfg->model_config.provider = "cpu";
     cfg->decoding_method = "greedy_search";
     cfg->max_active_paths = 4;
-
-    if (backend == 1) {
-        cfg->model_config.sense_voice.model = model_path;
-        cfg->model_config.sense_voice.language = "auto";
-        cfg->model_config.sense_voice.use_itn = 1;
-    } else if (backend == 2) {
-        cfg->model_config.paraformer.model = model_path;
-    } else {
-        free(cfg);
-        set_err(err_buf, err_buf_len, "unsupported backend code");
-        rv_sherpa_destroy(ctx);
-        return NULL;
-    }
+    cfg->model_config.sense_voice.model = model_path;
+    cfg->model_config.sense_voice.language = "auto";
+    cfg->model_config.sense_voice.use_itn = 1;
 
     ctx->recognizer = ctx->fn_create_recognizer(cfg);
     free(cfg);
@@ -195,11 +173,6 @@ void rv_sherpa_destroy(RVSherpaContext *ctx) {
         ctx->ort_handle = NULL;
     }
     free(ctx);
-}
-
-const char *rv_sherpa_version(RVSherpaContext *ctx) {
-    if (!ctx) return "";
-    return ctx->version_str;
 }
 
 int rv_sherpa_decode_int16(
@@ -238,9 +211,6 @@ int rv_sherpa_decode_int16(
     }
 
     out_result->text = dup_or_empty(res->text);
-    out_result->lang = dup_or_empty(res->lang);
-    out_result->emotion = dup_or_empty(res->emotion);
-    out_result->event = dup_or_empty(res->event);
 
     ctx->fn_destroy_result(res);
     ctx->fn_destroy_stream(stream);
@@ -250,11 +220,5 @@ int rv_sherpa_decode_int16(
 void rv_sherpa_free_result(RVSherpaDecodeResult *res) {
     if (!res) return;
     free(res->text);
-    free(res->lang);
-    free(res->emotion);
-    free(res->event);
     res->text = NULL;
-    res->lang = NULL;
-    res->emotion = NULL;
-    res->event = NULL;
 }

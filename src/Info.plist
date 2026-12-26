@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleIdentifier</key>
-    <string>dev.rin.rawvoice</string>
+    <string>io.rawvoice.cli</string>
     <key>CFBundleName</key>
     <string>rawvoice</string>
     <key>NSMicrophoneUsageDescription</key>

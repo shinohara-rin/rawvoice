@@ -1,7 +1,7 @@
 // rawvoice: Ultra-minimal single-binary native raw-audio push-to-talk + MCP server for coding agents.
 //
 // Commands:
-//   rawvoice start [flags]                     Start background PTT daemon (inherits terminal TCC)
+//   rawvoice start [flags]                     Start background PTT daemon (inherits terminal permissions)
 //   rawvoice stop                              Stop background PTT daemon
 //   rawvoice run [flags]                       Run PTT in foreground
 //   rawvoice --mcp                             Run stdio MCP server (`listen_audio`)
@@ -111,15 +111,6 @@ struct AppConfig: Codable {
         }
         return decoded
     }
-
-    func save() {
-        try? FileManager.default.createDirectory(atPath: Paths.configDir, withIntermediateDirectories: true)
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? enc.encode(self) {
-            try? data.write(to: URL(fileURLWithPath: Paths.configFile), options: .atomic)
-        }
-    }
 }
 
 // MARK: - Daemon PID Helpers
@@ -137,7 +128,7 @@ func readRunningDaemonPid() -> pid_t? {
     return pid
 }
 
-// MARK: - Optional SenseVoice Discovery & Bridge (Zero Hard Dependency)
+// MARK: - Optional ASR Discovery & Bridge
 
 struct SenseVoiceAssets {
     let libDir: String
@@ -169,7 +160,7 @@ struct SenseVoiceAssets {
 }
 
 final class OptionalLiveASR {
-    private let queue = DispatchQueue(label: "dev.rin.rawvoice.asr", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "io.rawvoice.asr", qos: .userInitiated)
     private var ctx: OpaquePointer?
     private var loadAttempted = false
 
@@ -186,7 +177,10 @@ final class OptionalLiveASR {
         loadAttempted = true
         guard let assets = SenseVoiceAssets.discover() else { return }
         var errBuf = [CChar](repeating: 0, count: 512)
-        ctx = rv_sherpa_create(assets.libDir, 1, assets.modelPath, assets.tokensPath, 4, &errBuf, Int32(errBuf.count))
+        ctx = rv_sherpa_create(assets.libDir, assets.modelPath, assets.tokensPath, 4, &errBuf, Int32(errBuf.count))
+        if ctx == nil {
+            fputs("[rawvoice] Live subtitle init failed: \(String(cString: errBuf))\n", stderr)
+        }
     }
 
     func decodeAsync(samples: [Int16], completion: @escaping (String) -> Void) {
@@ -197,7 +191,7 @@ final class OptionalLiveASR {
                 completion("")
                 return
             }
-            var res = RVSherpaDecodeResult(text: nil, lang: nil, emotion: nil, event: nil)
+            var res = RVSherpaDecodeResult(text: nil)
             let rc = samples.withUnsafeBufferPointer { buf -> Int32 in
                 guard let base = buf.baseAddress else { return -1 }
                 return rv_sherpa_decode_int16(ctx, base, Int32(samples.count), 16000, &res)
@@ -266,7 +260,7 @@ func runMCPServer() -> Int32 {
         case "tools/list":
             let tool: [String: Any] = [
                 "name": "listen_audio",
-                "description": "Read a local voice clip (.m4a, .wav, .mp3, .ogg, .flac) and return native raw audio directly to the model.",
+                "description": "Read a local voice clip (.m4a, .wav, .mp3, .aac, .ogg, .opus, .flac, .webm) and return native raw audio directly to the model.",
                 "annotations": [
                     "readOnlyHint": true,
                     "destructiveHint": false,
@@ -278,7 +272,7 @@ func runMCPServer() -> Int32 {
                     "properties": [
                         "path": [
                             "type": "string",
-                            "description": "Absolute path to the local audio clip file (e.g. ~/.local/share/rawvoice/clips/....m4a).",
+                            "description": "Path to the local audio clip file (absolute or ~-prefixed, e.g. ~/.local/share/rawvoice/clips/....m4a).",
                         ],
                     ],
                     "required": ["path"],
@@ -621,7 +615,7 @@ func printStatus() {
             "inputMonitoring": inputAuth,
             "accessibility": axAuth,
         ],
-        "senseVoice": [
+        "asr": [
             "installed": asrAssets != nil,
             "modelPath": asrAssets?.modelPath ?? "",
         ],
@@ -639,10 +633,10 @@ func printStatus() {
 
 func printHelp() {
     print("""
-    rawvoice \(kAppVersion) — Single-binary native raw-audio PTT + MCP for coding agents
+    rawvoice \(kAppVersion) — Native raw-audio push-to-talk + MCP server for coding agents
 
     Usage:
-      rawvoice start [options]                  Start background PTT daemon (inherits terminal TCC)
+      rawvoice start [options]                  Start background PTT daemon (inherits terminal permissions)
       rawvoice stop                             Stop background PTT daemon
       rawvoice run [options]                    Run PTT in foreground
       rawvoice --mcp                            Run stdio MCP server (`listen_audio`)
@@ -655,7 +649,7 @@ func printHelp() {
       --hotkey <key>   right_option (default) | right_command | right_shift | right_control
       --no-submit      Paste clip path without pressing Enter
       --no-hud         Disable floating recording HUD (pure headless)
-      --no-preview     Disable optional SenseVoice live subtitle preview
+      --no-preview     Disable optional live subtitle preview
       --no-emoji       Paste bare file path without `🎙️ ` prefix
     """)
 }
@@ -786,7 +780,7 @@ func pasteIntoFrontmostApp(_ text: String, autoSubmit: Bool) {
     }
 }
 
-// MARK: - Optional Floating Non-Activating HUD Panel (No Menu Bar / No .app Needed)
+// MARK: - Floating Non-Activating HUD Panel
 
 final class LevelBarsView: NSView {
     private var barLayers: [CALayer] = []
@@ -802,17 +796,17 @@ final class LevelBarsView: NSView {
             layer?.addSublayer(bar)
             barLayers.append(bar)
         }
-        update(level: 0.0, active: true)
+        update(level: 0.0)
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
     override func layout() {
         super.layout()
-        update(level: 0.0, active: true)
+        update(level: 0.0)
     }
 
-    func update(level: Double, active: Bool) {
+    func update(level: Double) {
         let clamped = CGFloat(max(0.0, min(1.0, level)))
         let totalH = bounds.height
         let barW: CGFloat = 2.5
@@ -820,13 +814,11 @@ final class LevelBarsView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for (i, bar) in barLayers.enumerated() {
-            let h = active ? max(3.0, 3.0 + clamped * weights[i] * (totalH - 4.0)) : 3.0
+            let h = max(3.0, 3.0 + clamped * weights[i] * (totalH - 4.0))
             let x = CGFloat(i) * (barW + gap)
             let y = (totalH - h) / 2.0
             bar.frame = CGRect(x: x, y: y, width: barW, height: h)
-            bar.backgroundColor = active
-                ? (clamped > 0.12 ? NSColor.systemRed.cgColor : NSColor.secondaryLabelColor.cgColor)
-                : NSColor.systemOrange.cgColor
+            bar.backgroundColor = clamped > 0.12 ? NSColor.systemRed.cgColor : NSColor.secondaryLabelColor.cgColor
         }
         CATransaction.commit()
     }
@@ -951,13 +943,13 @@ final class HUDPanelController {
         let secs = max(0, Int(elapsedSec))
         timerLabel.stringValue = String(format: "%d:%02d", secs / 60, secs % 60)
         hintLabel.stringValue = hint
-        barsView.update(level: level, active: true)
+        barsView.update(level: level)
         dotView.layer?.backgroundColor = NSColor.systemRed.cgColor
 
         if previewEnabled {
             let trimmed = (subtitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
-                subtitleLabel.stringValue = "Listening… (preview only — sending raw audio)"
+                subtitleLabel.stringValue = "Listening…"
                 subtitleLabel.textColor = .tertiaryLabelColor
             } else {
                 subtitleLabel.stringValue = trimmed.count > 120 ? "…" + String(trimmed.suffix(118)) : trimmed
@@ -989,7 +981,7 @@ final class RawVoiceEngine {
     let asr = OptionalLiveASR()
     var hud: HUDPanelController?
 
-    private let audioQueue = DispatchQueue(label: "dev.rin.rawvoice.audio", qos: .userInteractive)
+    private let audioQueue = DispatchQueue(label: "io.rawvoice.audio", qos: .userInteractive)
     private var audioEngine: AVAudioEngine? // accessed exclusively on audioQueue
     private let pcmLock = NSLock()
     private var pcmSamples: [Int16] = []
@@ -1619,7 +1611,7 @@ case "run":
     runForeground(flags: rest)
 case "setup":
     let hasCodexFlag = rest.contains("--codex")
-    let hasAgyFlag = rest.contains("--antigravity") || rest.contains("--agy")
+    let hasAgyFlag = rest.contains("--antigravity")
     let dryRun = rest.contains("--dry-run")
     let both = !hasCodexFlag && !hasAgyFlag
     let summary = performSetup(codex: both || hasCodexFlag, antigravity: both || hasAgyFlag, dryRun: dryRun)
